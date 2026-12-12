@@ -19,13 +19,418 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: "temurin"
           java-version: "17"
+
+      - name: Locate or bootstrap project files
+        shell: bash
+        run: |
+          # 1) If a ZIP archive was uploaded directly without extracting, unpack it
+          if [ ! -f "package.json" ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Extracting archive: $ZIP_FILE"
+              unzip -o "$ZIP_FILE" -d .
+            fi
+          fi
+
+          # 2) If project files are inside a subfolder, promote them to repository root
+          if [ ! -f "package.json" ]; then
+            SUB_PKG=$(find . -maxdepth 3 -name "package.json" | head -n 1)
+            if [ -n "$SUB_PKG" ]; then
+              SUB_DIR=$(dirname "$SUB_PKG")
+              echo "Found package.json in $SUB_DIR — copying to root"
+              cp -rn "$SUB_DIR"/. . || cp -r "$SUB_DIR"/* .
+            fi
+          fi
+
+          # 3) If only the HTML game + workflow YAML were uploaded, auto-bootstrap Capacitor + fullscreen + icon
+          if [ ! -f "package.json" ]; then
+            echo "Bootstrapping Capacitor Android project from HTML game..."
+            HTML_FILE=$(find . -maxdepth 3 -type f \( -name "*.html" -o -name "*.htm" \) | grep -v "^\./www/" | head -n 1)
+            if [ -z "$HTML_FILE" ]; then
+              echo "::error::No HTML game file or package.json found. Upload your .html game file or extract the ZIP to the repo root."
+              exit 1
+            fi
+            echo "Using HTML game: $HTML_FILE"
+            mkdir -p www android-patch/res/values android-patch/res/mipmap-anydpi-v26 scripts
+
+            cp "$HTML_FILE" www/index.html
+            node -e '
+              const fs = require("fs");
+              let html = fs.readFileSync("www/index.html", "utf8");
+              const vp = "width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover";
+              if (/<meta\s+name=["\x27]viewport["\x27][^>]*>/i.test(html)) {
+                html = html.replace(/<meta\s+name=["\x27]viewport["\x27][^>]*>/i, "<meta name=\"viewport\" content=\"" + vp + "\">");
+              } else if (/<head[^>]*>/i.test(html)) {
+                html = html.replace(/<head[^>]*>/i, (m) => m + "\n<meta name=\"viewport\" content=\"" + vp + "\">");
+              }
+              const css = "<style id=\"apk-immersive-patch\">html,body{width:100%;height:100%;margin:0;padding:0;overscroll-behavior:none;-webkit-touch-callout:none;touch-action:manipulation;}</style>";
+              if (!html.includes("apk-immersive-patch")) {
+                html = /<\/head>/i.test(html)
+                  ? html.replace(/<\/head>/i, css + "\n</head>")
+                  : css + "\n" + html;
+              }
+              fs.writeFileSync("www/index.html", html, "utf8");
+            '
+
+            cat <<'EOF' > package.json
+          {
+            "name": "lol-team-manager",
+            "version": "1.0.0",
+            "private": true,
+            "type": "module",
+            "scripts": {
+              "android:add": "npx cap add android && node scripts/configure-android.mjs && npx cap sync android",
+              "android:sync": "node scripts/configure-android.mjs && npx cap sync android"
+            },
+            "dependencies": {
+              "@capacitor/android": "^6.1.2",
+              "@capacitor/core": "^6.1.2"
+            },
+            "devDependencies": {
+              "@capacitor/cli": "^6.1.2"
+            }
+          }
+          EOF
+
+            cat <<'EOF' > capacitor.config.json
+          {
+            "appId": "com.lolteammanager.game",
+            "appName": "LoL Team Manager",
+            "webDir": "www",
+            "android": {
+              "allowMixedContent": true,
+              "backgroundColor": "#333333"
+            }
+          }
+          EOF
+
+            cat <<'EOF' > android-patch/MainActivity.java
+          package com.lolteammanager.game;
+
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  applyFullscreen();
+                  configureWebView();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  applyFullscreen();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyFullscreen();
+                  }
+              }
+
+              private void configureWebView() {
+                  try {
+                      if (this.bridge != null && this.bridge.getWebView() != null) {
+                          WebView webView = this.bridge.getWebView();
+                          WebSettings settings = webView.getSettings();
+                          settings.setDomStorageEnabled(true);
+                          settings.setDatabaseEnabled(true);
+                          settings.setMediaPlaybackRequiresUserGesture(false);
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+
+              private void applyFullscreen() {
+                  Window window = getWindow();
+                  if (window == null) return;
+
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+                  WindowCompat.setDecorFitsSystemWindows(window, false);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      WindowManager.LayoutParams lp = window.getAttributes();
+                      lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      window.setAttributes(lp);
+                  }
+
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(window, window.getDecorView());
+                  if (controller != null) {
+                      controller.setSystemBarsBehavior(
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      );
+                      controller.hide(WindowInsetsCompat.Type.systemBars());
+                  }
+
+                  View decorView = window.getDecorView();
+                  decorView.setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN
+                  );
+              }
+          }
+          EOF
+
+            cat <<'EOF' > android-patch/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
+                  <item name="colorPrimary">#FF8800</item>
+                  <item name="colorPrimaryDark">#141414</item>
+                  <item name="colorAccent">#FF8800</item>
+                  <item name="android:windowBackground">#333333</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">#333333</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">#333333</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          EOF
+
+            cat <<'EOF' > android-patch/styles-v28.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:windowBackground">#333333</item>
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+              </style>
+          </resources>
+          EOF
+
+            cat <<'EOF' > android-patch/res/values/ic_launcher_background.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#141414</color>
+          </resources>
+          EOF
+
+            cat <<'EOF' > android-patch/res/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+            cat <<'EOF' > android-patch/res/mipmap-anydpi-v26/ic_launcher_round.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+            cat <<'EOF' > scripts/configure-android.mjs
+          import fs from 'fs';
+          import path from 'path';
+
+          const androidRoot = path.resolve('android');
+          const resDir = path.join(androidRoot, 'app/src/main/res');
+          const javaDir = path.join(androidRoot, 'app/src/main/java/com/lolteammanager/game');
+          const resValuesDir = path.join(resDir, 'values');
+          const resValuesV28Dir = path.join(resDir, 'values-v28');
+          const manifestPath = path.join(androidRoot, 'app/src/main/AndroidManifest.xml');
+          const buildGradlePath = path.join(androidRoot, 'app/build.gradle');
+
+          // 1. Write immersive fullscreen MainActivity.java
+          fs.mkdirSync(javaDir, { recursive: true });
+          fs.copyFileSync(
+            path.resolve('android-patch/MainActivity.java'),
+            path.join(javaDir, 'MainActivity.java')
+          );
+          console.log('Patched MainActivity.java for sticky immersive fullscreen.');
+
+          // 2. Surgically patch values/styles.xml (preserves Capacitor splash attributes) and write values-v28/styles.xml
+          fs.mkdirSync(resValuesDir, { recursive: true });
+          const targetStylesPath = path.join(resValuesDir, 'styles.xml');
+          if (fs.existsSync(targetStylesPath)) {
+            let styles = fs.readFileSync(targetStylesPath, 'utf8');
+            const fsItems = [
+              '<item name="android:windowFullscreen">true</item>',
+              '<item name="android:windowNoTitle">true</item>',
+              '<item name="windowActionBar">false</item>',
+              '<item name="windowNoTitle">true</item>',
+              '<item name="android:statusBarColor">@android:color/transparent</item>',
+              '<item name="android:navigationBarColor">@android:color/transparent</item>',
+              '<item name="android:windowBackground">#333333</item>'
+            ];
+
+            const injectIntoStyle = (xml, styleName, items) => {
+              const marker = '<style name="' + styleName + '"';
+              const startIdx = xml.indexOf(marker);
+              if (startIdx === -1) return xml;
+              const openEnd = xml.indexOf('>', startIdx);
+              const closeIdx = xml.indexOf('</style>', openEnd);
+              if (openEnd === -1 || closeIdx === -1) return xml;
+
+              let body = xml.slice(openEnd + 1, closeIdx);
+              for (const item of items) {
+                const nameAttr = item.split('name="')[1]?.split('"')[0];
+                if (!nameAttr) continue;
+                const itemTag = 'name="' + nameAttr + '"';
+                const existingIdx = body.indexOf(itemTag);
+                if (existingIdx !== -1) {
+                  const lineStart = body.lastIndexOf('<item', existingIdx);
+                  const lineEnd = body.indexOf('</item>', existingIdx);
+                  if (lineStart !== -1 && lineEnd !== -1) {
+                    body = body.slice(0, lineStart) + item + body.slice(lineEnd + 7);
+                    continue;
+                  }
+                }
+                body += '\n        ' + item;
+              }
+              return xml.slice(0, openEnd + 1) + body + '\n    ' + xml.slice(closeIdx);
+            };
+
+            styles = injectIntoStyle(styles, 'AppTheme.NoActionBar', fsItems);
+            styles = injectIntoStyle(styles, 'AppTheme.NoActionBarLaunch', [
+              '<item name="android:windowFullscreen">true</item>',
+              '<item name="android:statusBarColor">@android:color/transparent</item>',
+              '<item name="android:navigationBarColor">@android:color/transparent</item>'
+            ]);
+            fs.writeFileSync(targetStylesPath, styles, 'utf8');
+          } else {
+            fs.copyFileSync(path.resolve('android-patch/styles.xml'), targetStylesPath);
+          }
+
+          fs.mkdirSync(resValuesV28Dir, { recursive: true });
+          fs.copyFileSync(
+            path.resolve('android-patch/styles-v28.xml'),
+            path.join(resValuesV28Dir, 'styles.xml')
+          );
+          console.log('Patched styles.xml for edge-to-edge fullscreen.');
+
+          // 3. Copy custom launcher icon resources (adaptive + legacy mipmaps)
+          const patchResDir = path.resolve('android-patch/res');
+          if (fs.existsSync(patchResDir)) {
+            const copyRecursive = (src, dest) => {
+              fs.mkdirSync(dest, { recursive: true });
+              for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+                const s = path.join(src, entry.name);
+                const d = path.join(dest, entry.name);
+                if (entry.isDirectory()) {
+                  copyRecursive(s, d);
+                } else {
+                  fs.copyFileSync(s, d);
+                }
+              }
+            };
+            copyRecursive(patchResDir, resDir);
+            console.log('Applied custom Android launcher icons.');
+          }
+
+          // 4. Patch AndroidManifest.xml (orientation & hardware acceleration)
+          if (fs.existsSync(manifestPath)) {
+            let manifest = fs.readFileSync(manifestPath, 'utf8');
+            const orientation = 'unspecified';
+            if (orientation !== 'unspecified') {
+              if (manifest.includes('android:screenOrientation=')) {
+                manifest = manifest.replace(
+                  /android:screenOrientation="[^"]*"/,
+                  `android:screenOrientation="${orientation}"`
+                );
+              } else {
+                manifest = manifest.replace(
+                  /<activity([^>]*android:name="[^"]*MainActivity"[^>]*)>/,
+                  `<activity$1 android:screenOrientation="${orientation}">`
+                );
+              }
+            }
+            if (!manifest.includes('android:hardwareAccelerated=')) {
+              manifest = manifest.replace(
+                '<application',
+                '<application android:hardwareAccelerated="true"'
+              );
+            }
+            fs.writeFileSync(manifestPath, manifest, 'utf8');
+            console.log('Patched AndroidManifest.xml.');
+          }
+
+          // 5. Patch versionCode and versionName in app/build.gradle
+          if (fs.existsSync(buildGradlePath)) {
+            let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+            gradle = gradle
+              .replace(/versionCode\s+\d+/, 'versionCode 1')
+              .replace(/versionName\s+"[^"]*"/, 'versionName "1.0.0"');
+            fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+            console.log('Updated app/build.gradle version.');
+          }
+          EOF
+
+            # Generate launcher icon mipmaps from uploaded icon image (if present) or render a default emblem
+            ICON_SRC=$(find . -maxdepth 3 -type f \( -iname "icon*.png" -o -iname "icon*.jpg" -o -iname "logo*.png" -o -iname "*.png" -o -iname "*.jpg" \) | grep -v "^\./android" | head -n 1 || true)
+            IM_CMD=$(command -v convert || command -v magick || true)
+            if [ -z "$IM_CMD" ]; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick >/dev/null 2>&1 || true
+              IM_CMD=$(command -v convert || command -v magick || true)
+            fi
+            if [ -n "$IM_CMD" ]; then
+              if [ -z "$ICON_SRC" ]; then
+                mkdir -p resources
+                ICON_SRC="resources/icon.png"
+                $IM_CMD -size 512x512 xc:"#141414" \
+                  -fill "#FF8800" -draw "roundrectangle 44,44 468,468 72,72" \
+                  -fill "#141414" -draw "roundrectangle 64,64 448,448 56,56" \
+                  -fill "#FF8800" -draw "polygon 160,150 352,150 324,270 188,270" \
+                  -fill "#FF8800" -draw "rectangle 238,270 274,335" \
+                  -fill "#FF8800" -draw "roundrectangle 185,335 327,365 8,8" \
+                  "$ICON_SRC"
+              fi
+              for spec in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+                IFS=":" read -r d leg adp <<< "$spec"
+                mkdir -p "android-patch/res/mipmap-$d"
+                $IM_CMD "$ICON_SRC" -resize "${leg}x${leg}^" -gravity center -extent "${leg}x${leg}" "android-patch/res/mipmap-$d/ic_launcher.png"
+                cp "android-patch/res/mipmap-$d/ic_launcher.png" "android-patch/res/mipmap-$d/ic_launcher_round.png"
+                pad=$((adp * 68 / 100))
+                $IM_CMD -size "${adp}x${adp}" xc:none \( "$ICON_SRC" -resize "${pad}x${pad}^" -gravity center -extent "${pad}x${pad}" \) -gravity center -composite "android-patch/res/mipmap-$d/ic_launcher_foreground.png"
+              done
+            fi
+          fi
 
       - name: Install Capacitor dependencies
         run: npm install
@@ -36,7 +441,7 @@ jobs:
             npx cap add android
           fi
 
-      - name: Apply sticky immersive fullscreen & manifest config
+      - name: Apply sticky immersive fullscreen, icon & manifest config
         run: node scripts/configure-android.mjs
 
       - name: Sync web assets to Android
